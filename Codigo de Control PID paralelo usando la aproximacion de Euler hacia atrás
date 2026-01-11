@@ -1,0 +1,132 @@
+import machine
+import time
+import onewire
+import ds18x20
+import ssd1306
+
+# --- CONFIGURACIÓN DE PINES ---
+pwm_pin = machine.PWM(machine.Pin(5), freq=1000)
+
+pot = machine.ADC(machine.Pin(3))
+pot.atten(machine.ADC.ATTN_11DB) 
+
+boton = machine.Pin(6, machine.Pin.IN)
+
+dat = machine.Pin(4)
+ds_sensor = ds18x20.DS18X20(onewire.OneWire(dat))
+roms = ds_sensor.scan()
+
+i2c = machine.I2C(0, sda=machine.Pin(8), scl=machine.Pin(9))
+oled = ssd1306.SSD1306_I2C(128, 64, i2c)
+
+# --- CONSTANTES PID ---
+
+Kp = 135.31      # Ganancia Proporcional
+Ki = 0.3  # Ganancia Integral
+Kd = 263.39       # Ganancia Derivativa
+Ts = 20.0         # Tiempo de muestreo 
+ 
+
+# --- VARIABLES DE ESTADO ---
+error_previo = 0
+integral = 0
+setpoint = 25 
+temp_actual = 0
+pwm_salida = 0
+pantalla_actual = 0 
+ultimo_adc_estable = 0
+estado_boton_previo = 0
+lecturas_pot = []
+capacidad_filtro = 15 
+
+# --- FUNCIONES ---
+
+def leer_temperatura():
+    try:
+        ds_sensor.convert_temp()
+        time.sleep_ms(750) 
+        if roms:
+            return ds_sensor.read_temp(roms[0])
+        return 0
+    except:
+        return 0
+
+def actualizar_setpoint():
+    global setpoint, ultimo_adc_estable, lecturas_pot
+    lectura_raw = pot.read()
+    lecturas_pot.append(lectura_raw)
+    if len(lecturas_pot) > capacidad_filtro:
+        lecturas_pot.pop(0)
+    
+    lectura_promediada = sum(lecturas_pot) / len(lecturas_pot)
+    
+    if abs(lectura_promediada - ultimo_adc_estable) > 80:
+        setpoint = int((lectura_promediada * 60 / 4095) + 20)
+        ultimo_adc_estable = lectura_promediada
+
+def gestionar_boton():
+    global pantalla_actual, estado_boton_previo
+    estado_boton = boton.value()
+    if estado_boton == 1 and estado_boton_previo == 0:
+        pantalla_actual = 1 - pantalla_actual
+        time.sleep_ms(50) 
+    estado_boton_previo = estado_boton
+
+def refrescar_oled():
+    oled.fill(0)
+    if pantalla_actual == 0:
+        # PANTALLA PRINCIPAL
+        oled.text("--- CONTROL ---", 0, 0)
+        oled.text("Temp: {:.2f} C".format(temp_actual), 0, 20)
+        oled.text("SetP: {} C".format(setpoint), 0, 30)
+        oled.text("Err : {:.2f}".format(setpoint - temp_actual), 0, 40)
+        oled.text("PWM : {:.0f}/1023".format(pwm_salida), 0, 55)
+    else:
+        # PANTALLA DE PARÁMETROS 
+        oled.text("- PARAMETROS -", 0, 0)
+        oled.text("Kp: {:.6f}".format(Kp), 0, 20)
+        oled.text("Ki: {:.6f}".format(Ki), 0, 33)
+        oled.text("Kd: {:.6f}".format(Kd), 0, 44)
+        oled.text("Ts: {:.1f}s".format(Ts), 0, 56)
+    oled.show()
+
+# --- BUCLE PRINCIPAL ---
+print("Sistema Iniciado con parámetros de alta precisión...")
+proximo_muestreo = time.ticks_ms()
+
+while True:
+    actualizar_setpoint()
+    gestionar_boton()
+    refrescar_oled()
+    
+    if time.ticks_diff(time.ticks_ms(), proximo_muestreo) >= 0:
+        temp_actual = leer_temperatura()
+        error = setpoint - temp_actual
+        
+        # Cálculo PID usando la aproximación de euler hacia atras
+        # P = Kp * error
+        P = Kp * error
+        
+        # I[n] = I[n-1] + Ki * Ts * error
+        nuevo_integral = integral + (Ki * Ts * error)
+        
+        # D[n] = Kd * (error[n] - error[n-1]) / Ts
+        D = Kd * (error - error_previo) / Ts
+        
+        salida_raw = P + nuevo_integral + D
+        
+        # Anti-Saturación y Anti-Windup
+        if salida_raw > 1023:
+            pwm_salida = 1023
+        elif salida_raw < 0:
+            pwm_salida = 0
+        else:
+            pwm_salida = salida_raw
+            integral = nuevo_integral # Solo acumula si no está saturado
+            
+        pwm_pin.duty(int(pwm_salida))
+        error_previo = error
+        
+        proximo_muestreo = time.ticks_add(time.ticks_ms(), int(Ts * 1000))
+
+    time.sleep_ms(50)
